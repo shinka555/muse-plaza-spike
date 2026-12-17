@@ -1,0 +1,7 @@
+services:
+  - type: web
+    name: muse-plaza-spike
+    runtime: python
+    plan: free
+    buildCommand: "true"
+    startCommand: "python gateway.py"
