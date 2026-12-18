@@ -95,6 +95,9 @@ export class Plaza {
           }
           sheet[field] = val;
         }
+        if (Object.keys(state.sheets).length >= 200) {
+          return fail("シート数が上限に達しています");
+        }
         if (Object.values(state.sheets).some((s) => s.name === sheet.name)) {
           return fail("その名前のシートは既にあります");
         }
@@ -188,7 +191,15 @@ export class Plaza {
         if (!/^data:image\/(png|webp|jpeg);base64,[A-Za-z0-9+/=]+$/.test(img)) {
           return fail("画像形式が不正です（png/webp/jpegのdataURL）");
         }
-        if (img.length > 300000) return fail("画像が大きすぎます（約220KBまで）");
+        if (img.length > 200000) return fail("画像が大きすぎます（約150KBまで）");
+        const b64 = img.split(",")[1] || "";
+        let head;
+        try { head = atob(b64.slice(0, 24)); } catch { return fail("画像データが不正です"); }
+        const bytes = [...head].map((c) => c.charCodeAt(0));
+        const isPng = bytes[0] === 0x89 && bytes[1] === 0x50 && bytes[2] === 0x4e && bytes[3] === 0x47;
+        const isJpeg = bytes[0] === 0xff && bytes[1] === 0xd8 && bytes[2] === 0xff;
+        const isWebp = head.slice(0, 4) === "RIFF" && head.slice(8, 12) === "WEBP";
+        if (!isPng && !isJpeg && !isWebp) return fail("画像形式が不正です（実体がpng/jpeg/webpではありません）");
         state.avatars[s.sheet_id] = img;
         return { ok: true };
       },
@@ -364,10 +375,11 @@ $('enter').onclick=async()=>{
 async function refresh(){
   const r=await post('public_look',{});
   if(!r.ok)return;
+  const esc=s=>s.replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
   $('plaza').innerHTML=r.residents.map(v=>
     '<div class="res" style="left:'+v.x+'%;top:'+(45+v.y)+'%">'+
     (v.avatar?'<img src="'+v.avatar+'">':'<div style="font-size:44px">🙂</div>')+
-    '<div class="nm">'+v.name+'</div></div>').join('');
+    '<div class="nm">'+esc(v.name)+'</div></div>').join('');
   $('log').textContent=r.recent.map(m=>m.name+': '+m.text).join('\\n');
 }
 refresh(); setInterval(refresh,5000);
