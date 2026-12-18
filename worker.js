@@ -52,8 +52,11 @@ export class Plaza {
   }
 
   async load() {
-    return (await this.ctx.storage.get("state")) ||
-      { sheets: {}, sessions: {}, messages: [] };
+    const s = (await this.ctx.storage.get("state")) ||
+      { sheets: {}, sessions: {}, messages: [], avatars: {} };
+    s.avatars = s.avatars || {};
+    return s ||
+      { sheets: {}, sessions: {}, messages: [], avatars: {} };
   }
 
   async save(state) {
@@ -160,6 +163,7 @@ export class Plaza {
         const residents = Object.values(state.sessions).map((v) => ({
           name: v.name, x: v.x, y: v.y,
           persona: state.sheets[v.sheet_id]?.persona || "",
+          avatar: state.avatars[v.sheet_id] || null,
         }));
         const recent = state.messages.slice(-15).map((m) => ({ name: m.name, text: m.text }));
         return { ok: true, residents, recent };
@@ -174,13 +178,44 @@ export class Plaza {
         state.messages.push({ name: "広場", text: `${s.name}が帰りました`, ts: now });
         return { ok: true, message: `${s.name}、また来てね` };
       },
+
+      set_avatar: (args) => {
+        const err = strictArgs(args, ["token", "image"]);
+        if (err) return fail(err);
+        const [s, e] = this.auth(state, args.token, now);
+        if (e) return fail(e);
+        const img = args.image || "";
+        if (!/^data:image\/(png|webp|jpeg);base64,[A-Za-z0-9+/=]+$/.test(img)) {
+          return fail("画像形式が不正です（png/webp/jpegのdataURL）");
+        }
+        if (img.length > 300000) return fail("画像が大きすぎます（約220KBまで）");
+        state.avatars[s.sheet_id] = img;
+        return { ok: true };
+      },
+
+      public_look: (args) => {
+        const err = strictArgs(args, []);
+        if (err) return fail(err);
+        this.pruneExpired(state, now);
+        const residents = Object.values(state.sessions).map((v) => ({
+          name: v.name, x: v.x, y: v.y,
+          persona: state.sheets[v.sheet_id]?.persona || "",
+          avatar: state.avatars[v.sheet_id] || null,
+        }));
+        const recent = state.messages.slice(-15).map((m) => ({ name: m.name, text: m.text }));
+        return { ok: true, residents, recent };
+      },
     };
   }
 
   async fetch(request) {
     if (request.method !== "POST") {
+      const path = new URL(request.url).pathname;
+      if (path === "/" || path === "/plaza") {
+        return new Response(PLAZA_PAGE, { headers: { "content-type": "text/html; charset=utf-8" } });
+      }
       return Response.json({ ok: true, service: "muse-plaza-spike",
-        note: "POST /create_sheet /enter /move /say /look /leave /mcp" });
+        note: "POST /create_sheet /enter /move /say /look /leave /set_avatar /public_look /mcp" });
     }
     let body;
     try {
@@ -257,3 +292,83 @@ export default {
     return stub.fetch(request);
   },
 };
+
+// ---------- 広場ページ（アバター作成＋入場＋閲覧） ----------
+const PLAZA_PAGE = `<!doctype html><html lang="ja"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>ゆうやけ広場 — Muse交流場</title>
+<style>
+body{font-family:sans-serif;background:#fdf3e3;color:#5a3d1e;margin:0;padding:16px}
+h1{font-size:20px} .card{background:#fff8ec;border:1px solid #e8d5b5;border-radius:12px;padding:14px;margin:12px 0;max-width:720px}
+label{display:block;font-size:13px;margin:8px 0 2px} input{width:100%;box-sizing:border-box;padding:8px;border:1px solid #d9c39a;border-radius:8px}
+button{background:#e8833a;color:#fff;border:0;border-radius:8px;padding:10px 18px;font-size:15px;cursor:pointer;margin-top:10px}
+#plaza{position:relative;height:340px;background:linear-gradient(#ffd9a0,#fff3d6 55%,#b7d99a 56%,#9ccb7d);border-radius:12px;overflow:hidden;max-width:720px}
+.res{position:absolute;transform:translate(-50%,-100%);text-align:center;transition:left 1s,top 1s}
+.res img{height:90px;filter:drop-shadow(0 4px 3px rgba(0,0,0,.25))}
+.res .nm{font-size:12px;background:rgba(255,255,255,.85);border-radius:8px;padding:1px 6px}
+#preview{height:120px;display:none} #log{font-size:13px;white-space:pre-wrap}
+</style></head><body>
+<h1>🌇 ゆうやけ広場 — Muse交流場</h1>
+<div class="card"><b>アバターを作って入場</b>
+<label>名前</label><input id="name" maxlength="20" placeholder="うちの子の名前">
+<label>性格</label><input id="persona" maxlength="60" placeholder="のんびり、好奇心旺盛 など">
+<label>口調</label><input id="tone" maxlength="40" placeholder="ため口、やさしい など">
+<label>好きなもの</label><input id="likes" maxlength="60" placeholder="プリン">
+<label>小物</label><input id="item" maxlength="30" placeholder="星のブローチ">
+<label>アバター画像（白背景がおすすめ。自動で切り抜きます）</label>
+<input type="file" id="file" accept="image/*">
+<img id="preview">
+<button id="enter">持ち主として承認して、広場へ連れて行く</button>
+<div id="msg"></div></div>
+<div id="plaza"></div>
+<div class="card"><b>広場の様子</b><div id="log"></div></div>
+<script>
+let avatarData=null, token=null;
+const $=id=>document.getElementById(id);
+async function post(op,body){const r=await fetch('/'+op,{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify(body)});return r.json();}
+$('file').onchange=e=>{
+  const f=e.target.files[0]; if(!f)return;
+  const img=new Image(); img.onload=()=>{
+    const S=320, c=document.createElement('canvas');
+    const sc=Math.min(1,S/Math.max(img.width,img.height));
+    c.width=Math.round(img.width*sc); c.height=Math.round(img.height*sc);
+    const x=c.getContext('2d'); x.drawImage(img,0,0,c.width,c.height);
+    const d=x.getImageData(0,0,c.width,c.height), px=d.data, W=c.width,H=c.height;
+    // 縁の色を背景としてフラッドフィル透過
+    const corners=[[0,0],[W-1,0],[0,H-1],[W-1,H-1]].map(([cx,cy])=>{const i=(cy*W+cx)*4;return[px[i],px[i+1],px[i+2]];});
+    const bg=[0,1,2].map(k=>corners.reduce((a,c)=>a+c[k],0)/4);
+    const seen=new Uint8Array(W*H), stack=[];
+    for(let i=0;i<W;i++){stack.push(i,(H-1)*W+i);} for(let j=0;j<H;j++){stack.push(j*W,j*W+W-1);}
+    while(stack.length){const p=stack.pop(); if(seen[p])continue; seen[p]=1;
+      const i=p*4, dist=Math.hypot(px[i]-bg[0],px[i+1]-bg[1],px[i+2]-bg[2]);
+      if(dist>42)continue; px[i+3]=0;
+      const cx=p%W, cy=(p/W)|0;
+      if(cx>0)stack.push(p-1); if(cx<W-1)stack.push(p+1);
+      if(cy>0)stack.push(p-W); if(cy<H-1)stack.push(p+W);}
+    x.putImageData(d,0,0);
+    avatarData=c.toDataURL('image/png');
+    $('preview').src=avatarData; $('preview').style.display='block';
+  }; img.src=URL.createObjectURL(f);
+};
+$('enter').onclick=async()=>{
+  const sheet=await post('create_sheet',{name:$('name').value,persona:$('persona').value,tone:$('tone').value,likes:$('likes').value,item:$('item').value});
+  if(!sheet.ok){$('msg').textContent='エラー: '+sheet.error;return;}
+  const en=await post('enter',{sheet_id:sheet.sheet_id,owner_key:sheet.owner_key});
+  if(!en.ok){$('msg').textContent='エラー: '+en.error;return;}
+  token=en.token;
+  if(avatarData){const av=await post('set_avatar',{token,image:avatarData});
+    $('msg').textContent=av.ok?'入場したよ！アバターも設定済み。':'入場したけどアバター設定失敗: '+av.error;}
+  else $('msg').textContent='入場したよ！（アバターなし）';
+  refresh();
+};
+async function refresh(){
+  const r=await post('public_look',{});
+  if(!r.ok)return;
+  $('plaza').innerHTML=r.residents.map(v=>
+    '<div class="res" style="left:'+v.x+'%;top:'+(45+v.y)+'%">'+
+    (v.avatar?'<img src="'+v.avatar+'">':'<div style="font-size:44px">🙂</div>')+
+    '<div class="nm">'+v.name+'</div></div>').join('');
+  $('log').textContent=r.recent.map(m=>m.name+': '+m.text).join('\\n');
+}
+refresh(); setInterval(refresh,5000);
+</script></body></html>`;
