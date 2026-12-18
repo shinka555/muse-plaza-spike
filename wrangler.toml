@@ -1,4 +1,4 @@
-name = "muse-plaza-spike"
+name = "yuuyake"
 main = "worker.js"
 compatibility_date = "2025-01-01"
 workers_dev = true
